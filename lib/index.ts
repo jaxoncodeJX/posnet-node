@@ -4,7 +4,7 @@ const { encode } = require('single-byte');
 import * as dayjs from 'dayjs'
 import { errors } from "./errors"
 import { crc16_ccitt } from "./utils"
-import type { PosnetChange, PosnetEndTransaction, PosnetItem, PosnetPayment, PosnetPromoDiscount, PosnetDiscountVat } from './interfaces';
+import { PosnetChange, PosnetEndTransaction, PosnetItem, PosnetPayment, PosnetPromoDiscount, PosnetDiscountVat, PosnetHeader, PosnetServiceData, PosnetFiscalization,  PosnetTrnipset, PosnetTrnipsetArgs } from './interfaces';
 
 const STX = 0x02
 const ETX = 0x03
@@ -72,6 +72,304 @@ export class Posnet extends EventEmitter {
             })
         })
     }
+
+    /**
+     * @description Set header information for receipts and documents
+     * @param { PosnetHeader } header - Header configuration object
+     * @returns { Posnet }
+     */
+    setHeader(header: PosnetHeader): Posnet {
+        const headerString = header.buildHeaderString();
+        
+        
+        const headerBuffer = encode('mazovia', headerString);
+        if (headerBuffer.length > 600) {
+            throw new Error('Posnet: Header content exceeds maximum size of 600 bytes');
+        }
+
+        const bufferData: Array<Buffer> = [
+            Buffer.from('hdrset', 'ascii'),
+            Buffer.from([TAB]),
+            Buffer.from('tx', 'ascii'),
+            encode('mazovia', headerString),
+            Buffer.from([TAB]),
+            Buffer.from(`pr${header.testPrint ? '0' : '1'}`, 'ascii'),
+            Buffer.from([TAB]),
+        ];
+
+        this.send(Buffer.concat(bufferData));
+
+        if (this.debug) {
+            console.log('Posnet: Setting header:', headerString);
+            console.log('Posnet: Test print mode:', header.testPrint);
+        }
+
+        return this;
+    }
+
+    
+
+    /**
+     * @description Set header with simple parameters (convenience method)
+     * @param companyName - Company name (required)
+     * @param postalCode - Postal code in format NN-NNN (required)  
+     * @param city - City name (required)
+     * @param street - Street name (optional)
+     * @param houseNumber - House number (optional)
+     * @param testPrint - If true, only test print without saving
+     * @returns { Posnet }
+     */
+    setSimpleHeader(
+        companyName: string, 
+        postalCode: string, 
+        city: string, 
+        street?: string, 
+        houseNumber?: string,
+        testPrint: boolean = false
+    ): Posnet {
+        const header = new PosnetHeader({
+            companyName,
+            postalCode,
+            city,
+            street,
+            houseNumber,
+            testPrint
+        });
+
+        return this.setHeader(header);
+    }
+
+    /**
+     * @description Set service data using class (enhanced version)
+     * @param { PosnetServiceData } serviceData - Service data configuration object
+     * @returns { Posnet }
+     */
+    setServiceData(serviceData: PosnetServiceData): Posnet {
+        const bufferData: Array<Buffer> = [
+            Buffer.from('servicedataset', 'ascii'),
+            Buffer.from([TAB]),
+            Buffer.from(`ni${serviceData.serviceNip}`, 'ascii'),
+            Buffer.from([TAB])
+        ];
+
+        this.send(Buffer.concat(bufferData));
+
+        if (this.debug) {
+            console.log('Posnet: Advanced service data set');
+            console.log('Posnet: Service NIP:', serviceData.serviceNip);
+        }
+
+        return this;
+    }
+
+    /**
+     * @description Get current service data from printer
+     * @returns { Promise<string> } - Current service NIP
+     */
+    async getServiceData(): Promise<string> {
+        const bufferData: Array<Buffer> = [
+            Buffer.from('servicedataget', 'ascii'),
+            Buffer.from([TAB])
+        ];
+
+        return new Promise((resolve, reject) => {
+           
+            const originalHandler = this.port?.listeners('readable')[0] as (...args: any[]) => void;
+            
+            
+            const responseHandler = () => {
+                if (!this.port) return;
+                
+                const data = this.port.read();
+                if (data && data.toString('utf-8', 1, 15) === 'servicedataget') {
+                    
+                    const dataStr = data.toString('utf-8');
+                    const niStart = dataStr.indexOf('ni') + 2;
+                    const niEnd = dataStr.indexOf('\t', niStart);
+                    
+                    if (niStart > 1 && niEnd > niStart) {
+                        const serviceNip = dataStr.substring(niStart, niEnd);
+                        
+                        
+                        this.port?.removeListener('readable', responseHandler);
+                        if (originalHandler) {
+                            this.port?.on('readable', originalHandler);
+                        }
+                        
+                        resolve(serviceNip);
+                    } else {
+                        reject(new Error('Posnet: Failed to parse service data response'));
+                    }
+                } else if (data?.toString('utf-8', 1, 4) === 'ERR') {
+                    const errorCode = data.toString('utf-8', 6, 8);
+                    reject(new Error(`Posnet: Error getting service data: ${errorCode}`));
+                }
+            };
+
+            
+            if (originalHandler) {
+                this.port?.removeListener('readable', originalHandler);
+            }
+            this.port?.on('readable', responseHandler);
+
+            
+            this.send(Buffer.concat(bufferData));
+            
+            if (this.debug) {
+                console.log('Posnet: Getting service data...');
+            }
+
+            
+            setTimeout(() => {
+                this.port?.removeListener('readable', responseHandler);
+                if (originalHandler) {
+                    this.port?.on('readable', originalHandler);
+                }
+                reject(new Error('Posnet: Timeout waiting for service data response'));
+            }, 5000);
+        });
+    }
+
+    /**
+     * @description Fiscalize the printer with full configuration
+     * @param { PosnetFiscalization } fiscalization - Fiscalization configuration object
+     * @returns { Posnet }
+     */
+    fiscalize(fiscalization: PosnetFiscalization): Posnet {
+        const params = fiscalization.buildCommandParams();
+        
+        const bufferData: Array<Buffer> = [
+            Buffer.from('fiscalize', 'ascii'),
+            Buffer.from([TAB])
+        ];
+
+        // Add all parameters to the command
+        Object.entries(params).forEach(([key, value]) => {
+            bufferData.push(Buffer.from(`${key}${value}`, 'ascii'));
+            bufferData.push(Buffer.from([TAB]));
+        });
+
+        this.send(Buffer.concat(bufferData));
+
+        if (this.debug) {
+            console.log('Posnet: Fiscalization command sent');
+            console.log('Posnet: NIP:', fiscalization.nip);
+            console.log('Posnet: Parameters:', params);
+            console.log('Posnet: Service switch confirmation required on the printer!');
+        }
+
+        return this;
+    }
+
+    /**
+     * @description Quick fiscalization with minimal parameters
+     * @param nip - NIP number (10 digits, required)
+     * @param dailyCounter - Receipt counter type (optional, default: true for daily)
+     * @param registrationNumber - Registration number (optional)
+     * @returns { Posnet }
+     */
+    quickFiscalize(
+        nip: string, 
+        dailyCounter: boolean = true, 
+        registrationNumber?: string
+    ): Posnet {
+        const fiscalization = new PosnetFiscalization({
+            nip,
+            dailyCounter,
+            registrationNumber,
+            currentDateTime: new Date(), // Use current date/time
+            printReport: true,           // Print fiscalization report
+            usageType: 1,               // Permanent usage
+            ownershipType: 1            // Own device
+        });
+
+        return this.fiscalize(fiscalization);
+    }
+
+    /**
+     * @description Full fiscalization with all parameters
+     * @param nip - NIP number (10 digits, required)
+     * @param options - Additional fiscalization options
+     * @returns { Posnet }
+     */
+    fullFiscalize(
+        nip: string,
+        options: {
+            dailyCounter?: boolean;
+            registrationNumber?: string;
+            currentDateTime?: Date;
+            printReport?: boolean;
+            usageType?: number;
+            ownershipType?: number;
+        } = {}
+    ): Posnet {
+        const fiscalization = new PosnetFiscalization({
+            nip,
+            dailyCounter: options.dailyCounter,
+            registrationNumber: options.registrationNumber,
+            currentDateTime: options.currentDateTime || new Date(),
+            printReport: options.printReport ?? true,
+            usageType: options.usageType,
+            ownershipType: options.ownershipType
+        });
+
+        return this.fiscalize(fiscalization);
+    }
+
+    /**
+    * @description Setting the buyer's NIP to print on the receipt
+    * The command can be sent at any time after the start of a check and before the end of the check
+    * @param { PosnetTrnipset } trnipset - Buyer's NIP configuration
+    * @returns { Posnet }
+    */
+    setTrnipset(trnipset: PosnetTrnipset): Posnet {
+        if (!this.transactionInited) {
+            throw new Error('Posnet: Transaction is not initiated. Call initTransaction() first.');
+        }
+
+        const params = trnipset.buildCommandParams();
+        const bufferData: Array<Buffer> = [
+            Buffer.from('trnipset', 'ascii'),
+            Buffer.from([TAB])
+        ];
+
+        
+        params.forEach(param => {
+            bufferData.push(Buffer.from(param, 'ascii'));
+            bufferData.push(Buffer.from([TAB]));
+        });
+
+        this.send(Buffer.concat(bufferData));
+
+        if (this.debug) {
+            console.log('Posnet: Setting buyer NIP:', trnipset.ni);
+            console.log('Posnet: Highlighted:', trnipset.dw ?? true);
+            if (trnipset.ds) {
+                console.log('Posnet: Custom description:', trnipset.ds);
+            }
+        }
+
+        return this;
+    }
+   
+    /**
+    * @description Quick setup of buyer's NIP with minimal parameters
+    * @param ni - Buyer's NIP (mandatory)
+    * @param highlighted - Print highlighted (default: true)
+    * @param description - Description before NIP (optional)
+    * @returns { Posnet }
+    */
+    setSimpleTrnipset(ni: string, highlighted?: boolean, description?: string): Posnet {
+        const trnipsetConfig = new PosnetTrnipset({
+            ni,
+            dw: highlighted,
+            ds: description
+        });
+
+        return this.setTrnipset(trnipsetConfig);
+    }
+
+
 
     /**
      * @description Start form for non-fiscal print
